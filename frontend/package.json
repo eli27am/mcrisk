@@ -1,0 +1,1 @@
+{ "name": "mc-risk-frontend", "private": true, "version": "1.0.0", "dependencies": { "echarts": "^5.5.1" } }

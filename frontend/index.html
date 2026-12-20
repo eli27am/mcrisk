@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MC Risk · Portfolio Risk & Simulation</title>
+<script>document.documentElement.dataset.theme = localStorage.getItem("mcrisk.theme") || "dark";</script>
+<link rel="stylesheet" href="/static/css/app.css">
+<script src="/vendor/echarts.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark" id="brand-mark"></span><span class="txt"><b>MC Risk</b></span></div>
+  <div class="pf-switch">
+    <button class="pf-trigger" id="pf-trigger" aria-haspopup="menu" aria-expanded="false" title="Switch, create, rename or delete portfolios">
+      <span class="pf-av" id="pf-av">–</span><span class="nm" id="pf-name">Loading…</span><span id="pf-fav"></span><span class="caret" id="pf-caret"></span></button>
+  </div>
+  <div class="freshness" id="data-status"></div>
+  <div class="search" id="search" role="search">
+    <button class="s-ico" id="search-ico" aria-label="Search holdings, pages and actions" title="Search ( / )"></button>
+    <input id="search-in" type="text" placeholder="Holding, page, ticker or action…" autocomplete="off" spellcheck="false" aria-label="Search" tabindex="-1">
+    <span class="s-key">esc</span>
+  </div>
+  <div class="top-actions">
+    <button class="btn icon ghost" id="theme-btn" aria-label="Toggle light / dark mode" title="Toggle light / dark mode"></button>
+    <button class="btn ghost" data-global="refresh-data" id="refresh-btn" title="Re-download prices and metadata from the provider"></button>
+    <button class="btn primary run-btn" data-global="run-sim" id="run-btn" data-magnetic></button>
+  </div>
+</header>
+<div class="shell">
+  <nav class="sidenav" id="nav" aria-label="Sections"></nav>
+  <main id="main"></main>
+</div>
+<footer class="statusbar" id="statusbar"></footer>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="modal" class="modal hidden"><div class="modal-card" id="modal-card"></div></div>
+<script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
