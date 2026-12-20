@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS meta (
     body TEXT NOT NULL,
     fetched_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_failures (
+    client TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_failures_client ON login_failures(client, at);
 """
 
 # Kept for anything that imported the old constant.
@@ -334,3 +339,21 @@ def get_meta(ticker: str) -> Optional[Dict[str, Any]]:
 def store_meta(ticker: str, body: Dict[str, Any]) -> None:
     with connect() as c:
         _upsert(c, "meta", ("ticker", "body", "fetched_at"), ("ticker",), [(ticker, json.dumps(body), now_iso())])
+
+
+# ------------------------------------------------------------ sign-in throttle
+def record_login_failure(client: str, at: str, prune_before: str) -> None:
+    with connect() as c:
+        c.run("DELETE FROM login_failures WHERE at < ?", (prune_before,))
+        c.run("INSERT INTO login_failures (client, at) VALUES (?,?)", (client, at))
+
+
+def count_login_failures(client: str, since: str) -> int:
+    with connect() as c:
+        row = c.one("SELECT COUNT(*) AS n FROM login_failures WHERE client=? AND at >= ?", (client, since))
+    return int(row["n"]) if row else 0
+
+
+def clear_login_failures(client: str) -> None:
+    with connect() as c:
+        c.run("DELETE FROM login_failures WHERE client=?", (client,))

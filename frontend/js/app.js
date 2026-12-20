@@ -85,6 +85,24 @@ function toggleTheme() {
 }
 document.getElementById("theme-btn").addEventListener("click", toggleTheme);
 
+// ------------------------------------------------------------ sign-out
+async function signOut() {
+  const b = document.getElementById("signout-btn");
+  b.disabled = true;
+  try {
+    await api("/api/auth/logout", { body: {} });
+    location.replace("/login");
+  } catch (e) { b.disabled = false; toast(e.message, true); }
+}
+document.getElementById("signout-btn").addEventListener("click", signOut);
+function syncAuth() {
+  const a = state.health?.auth, b = document.getElementById("signout-btn");
+  const on = a?.mode === "on" && !!a.user;
+  b.hidden = !on;
+  b.innerHTML = ICONS.logout;
+  if (on) { b.title = `Sign out (${a.user})`; b.setAttribute("aria-label", `Sign out ${a.user}`); }
+}
+
 // ------------------------------------------------------------------ loading
 async function loadPortfolios() {
   state.portfolios = await api("/api/portfolios");
@@ -159,6 +177,7 @@ function searchItems(qRaw) {
   add("Actions", "Refresh market data", "re-download prices and metadata", () => document.querySelector('[data-global="refresh-data"]').click());
   add("Actions", (document.documentElement.dataset.theme === "light" ? "Dark" : "Light") + " mode", "switch colour theme", toggleTheme);
   add("Actions", "Open report", "investment committee report", () => window.open(`/api/portfolios/${state.pid}/report`, "_blank"));
+  if (state.health?.auth?.mode === "on" && state.health.auth.user) add("Actions", "Sign out", `signed in as ${state.health.auth.user}`, signOut);
   state.portfolios.filter((p) => p.id !== state.pid).forEach((p) => add("Portfolios", p.name, "switch portfolio", () => selectPortfolio(p.id)));
   const score = (it) => {
     const l = it.label.toLowerCase(), s = (it.sub || "").toLowerCase();
@@ -506,6 +525,7 @@ window.addEventListener("hashchange", () => {
   enhance();
   try {
     state.health = await api("/api/health");
+    syncAuth();
     await loadPortfolios();
     const v = location.hash.slice(1);
     if (VIEWS[v]) state.view = v;

@@ -6,9 +6,14 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 # Where the SQLite database (portfolios, runs, market-data cache) lives.
 # MCRISK_DATA_DIR overrides it. On Vercel the deployment is read-only except /tmp, which is
 # per-instance and wiped when the instance is recycled (see README › Deploying to Vercel).
-ON_VERCEL = bool(os.environ.get("VERCEL"))
+ON_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 DATA_DIR = Path(os.environ.get("MCRISK_DATA_DIR") or ("/tmp/mcrisk" if ON_VERCEL else ROOT_DIR / "data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:                     # read-only deployment that didn't identify itself: use the temp dir
+    DATA_DIR = Path("/tmp/mcrisk")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ON_VERCEL = True
 DB_PATH = DATA_DIR / "mcrisk.sqlite3"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 

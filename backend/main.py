@@ -1,4 +1,5 @@
 """HTTP API (FastAPI). Run with:  uvicorn backend.main:app --port 8765"""
+import asyncio
 import json
 import logging
 import math
@@ -7,9 +8,12 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from urllib.parse import quote, urlparse
+
+from . import auth
 from . import portfolio as pfm
 from . import report, storage
 from .config import (ALLOWED_HORIZONS, ALLOWED_SIMULATIONS, BENCHMARK_LABEL, DATA_SOURCE_NAME, FRONTEND_DIR,
@@ -144,13 +148,109 @@ def _startup():
     storage.init_db()
 
 
+# ------------------------------------------------------------------ sign-in
+_PUBLIC = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status"}
+
+
+def _safe_next(target: Optional[str]) -> str:
+    """Only same-site paths are allowed after sign-in (no open redirects)."""
+    if not target or not target.startswith("/") or target.startswith("//") or "\\" in target:
+        return "/"
+    return target
+
+
+def _same_origin(request: Request) -> bool:
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    return urlparse(origin).netloc == request.headers.get("host", "")
+
+
+@app.middleware("http")
+async def _require_sign_in(request: Request, call_next):
+    path = request.url.path
+    m = auth.mode()
+    if m == "off" or path in _PUBLIC or path.startswith(("/static/", "/vendor/")):
+        return await call_next(request)
+    if m == "on" and auth.verify_token(request.cookies.get(auth.COOKIE)):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
+            return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        return await call_next(request)
+    wants_page = request.method == "GET" and (not path.startswith("/api/") or "text/html" in request.headers.get("accept", ""))
+    if wants_page:
+        nxt = path + (f"?{request.url.query}" if request.url.query else "")
+        return RedirectResponse("/login" + ("" if nxt == "/" else f"?next={quote(nxt, safe='')}"), status_code=303)
+    return JSONResponse({"detail": "Sign in to continue", "auth": m}, status_code=401)
+
+
+def _is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https")
+
+
+@app.get("/login")
+def login_page(request: Request, next: Optional[str] = None):
+    m = auth.mode()
+    if m == "off" or (m == "on" and auth.verify_token(request.cookies.get(auth.COOKIE))):
+        return RedirectResponse(_safe_next(next), status_code=303)
+    return FileResponse(FRONTEND_DIR / "login.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    return {"mode": auth.mode(), "user": auth.verify_token(request.cookies.get(auth.COOKIE))}
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request, body: Dict = Body(default={})):
+    m = auth.mode()
+    if m == "off":
+        return {"ok": True, "user": None}
+    if m == "locked":
+        return JSONResponse({"detail": "Sign-in isn't set up on this site yet: add MCRISK_USERNAME and MCRISK_PASSWORD "
+                                       "in Vercel → Settings → Environment Variables, then redeploy."}, status_code=503)
+    if not _same_origin(request):
+        return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+    client = auth.client_address(request)
+    if auth.failures(client) >= auth.MAX_FAILURES:
+        return JSONResponse({"detail": f"Too many attempts. Try again in {auth.FAILURE_WINDOW_MIN} minutes."},
+                            status_code=429, headers={"Retry-After": str(auth.FAILURE_WINDOW_MIN * 60)})
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    remember = bool(body.get("remember"))
+    if not username or not password:
+        return JSONResponse({"detail": "Enter your username and password."}, status_code=422)
+    if not auth.check_credentials(username, password):
+        n = auth.record_failure(client)
+        await asyncio.sleep(0.6)                     # slow down guessing a little more
+        left = auth.MAX_FAILURES - n
+        msg = "Incorrect username or password."
+        if 0 < left <= 3:
+            msg += f" {left} attempt{'s' if left != 1 else ''} left before a {auth.FAILURE_WINDOW_MIN}-minute pause."
+        elif left <= 0:
+            msg = f"Too many attempts. Try again in {auth.FAILURE_WINDOW_MIN} minutes."
+        return JSONResponse({"detail": msg}, status_code=401 if left > 0 else 429)
+    auth.clear_failures(client)
+    resp = JSONResponse({"ok": True, "user": username})
+    resp.set_cookie(auth.COOKIE, auth.make_token(username, remember), httponly=True, samesite="lax",
+                    secure=_is_https(request), path="/", max_age=auth.REMEMBER_SECONDS if remember else None)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE, path="/", secure=_is_https(request), httponly=True, samesite="lax")
+    return resp
+
+
 # --------------------------------------------------------------------- meta
 @app.get("/api/health")
-def health():
+def health(request: Request):
     return {"ok": True, "data_source": DATA_SOURCE_NAME, "benchmark": BENCHMARK_LABEL,
             "allowed_simulations": ALLOWED_SIMULATIONS, "allowed_horizons": ALLOWED_HORIZONS,
             "defaults": {"assumptions": DEFAULT_ASSUMPTIONS, "simulation": DEFAULT_SIMULATION},
             # SQLite on a serverless host lives in /tmp and is lost when the instance is recycled
+            "auth": {"mode": auth.mode(), "user": auth.verify_token(request.cookies.get(auth.COOKIE))},
             "storage": {"backend": storage.BACKEND,
                         "persistent": storage.BACKEND == "postgres" or not ON_VERCEL}}
 

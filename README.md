@@ -37,6 +37,19 @@ Steps:
 3. Open the site: the bottom of the left sidebar should read **Storage: Postgres**. If it reads
    *Storage: temporary — add a database* (in red), the function cannot see `DATABASE_URL`.
 
+4. **Protect the site with a sign-in.** In **Settings → Environment Variables** add `MCRISK_USERNAME` and
+   `MCRISK_PASSWORD` (choose a long password), then **Redeploy**. Every page and API call then needs a signed-in
+   session; signing out is the arrow button at the top right. Until both variables exist, a Vercel deployment is
+   **locked** and the sign-in page says what to set — it is never left open by accident.
+
+**How sign-in works.** One owner account, read from those environment variables (never stored in the repository or
+the database). After signing in, the browser holds an HttpOnly, SameSite=Lax cookie signed with HMAC-SHA256 — for 30
+days with *Keep me signed in*, otherwise until the browser closes (and at most 12 hours). Changing the password signs
+every device out; set `MCRISK_SESSION_SECRET` if you want sessions to survive a password change. After 8 wrong
+attempts from one address, sign-in pauses for 15 minutes (counted in the database, so it holds across serverless
+instances). Requests from other websites are refused. Locally, sign-in is off unless you export the two variables
+before `./run.sh`.
+
 **How storage works.** `backend/storage.py` has two backends with identical tables:
 
 * **Postgres** whenever `DATABASE_URL` (or `POSTGRES_URL`) is set: portfolios, the last 20 runs per portfolio and the

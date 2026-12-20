@@ -16,6 +16,11 @@ export async function api(path, opts = {}) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    // signed out (or the session expired): go to the sign-in page and come back here afterwards
+    location.replace("/login?next=" + encodeURIComponent(location.pathname + location.search + location.hash));
+    throw new Error("Signed out — redirecting to sign-in…");
+  }
   if (!res.ok) {
     let msg = (data && data.detail) || res.statusText;
     if (Array.isArray(msg)) msg = msg.map((d) => d.msg).join("; ");
@@ -191,6 +196,10 @@ export const ICONS = {
   bank: P('<path d="M3 10l9-6 9 6M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 21h18"/>'),
   sliders: P('<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>'),
   compare: P('<path d="M7 4v16M17 4v16M3 8h8M13 16h8"/>'),
+  logout: P('<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 16l-4-4 4-4M6 12h10"/>'),
+  lock: P('<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>'),
+  eye: P('<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeOff: P('<path d="M3 3l18 18"/><path d="M10.6 5.6A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-3 3.7M6.6 6.6A15.8 15.8 0 0 0 2.5 12S6 18.5 12 18.5c1.7 0 3.2-.5 4.5-1.2"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'),
   logoMark: P('<path d="M4 18c3-1 4-8 8-8s5 4 8-4" stroke-width="2.2"/><circle cx="20" cy="6" r="1.6" fill="currentColor" stroke="none"/>'),
 };
 
