@@ -48,6 +48,13 @@ class _FakePg:
 
     def execute(self, sql, params=()):
         assert "?" not in sql and "INSERT OR REPLACE" not in sql, sql
+        if "ADD COLUMN IF NOT EXISTS" in sql:          # Postgres-only syntax: emulate it on SQLite
+            table, col = sql.split("ALTER TABLE ")[1].split()[0], sql.split("IF NOT EXISTS ")[1].split()[0]
+            if any(r["name"] == col for r in self.db.execute(f"PRAGMA table_info({table})")):
+                return _Res(self.db.execute("SELECT 1 WHERE 0"))
+            sql = sql.replace("IF NOT EXISTS ", "")
+        if "ON CONFLICT (name) DO NOTHING" in sql:
+            sql = sql.replace("INSERT INTO", "INSERT OR IGNORE INTO").replace(" ON CONFLICT (name) DO NOTHING", "")
         return _Res(self.db.execute(sql.replace("DOUBLE PRECISION", "REAL").replace("%s", "?"), params))
 
     def cursor(self):
@@ -75,13 +82,44 @@ def store(request, tmp_path, monkeypatch):
 
 
 def test_portfolio_roundtrip(store):
-    p = store.save_portfolio({"name": "A", "holdings": [{"ticker": "AAPL", "quantity": 2}]})
-    assert store.get_portfolio(p["id"])["holdings"][0]["quantity"] == 2
-    store.save_portfolio({"name": "B", "holdings": []}, p["id"])
-    assert [r["name"] for r in store.list_portfolios()] == ["B"]
-    assert store.get_portfolio(p["id"])["created_at"] == p["created_at"]
-    store.delete_portfolio(p["id"])
-    assert store.get_portfolio(p["id"]) is None
+    p = store.create_portfolio({"name": "A", "holdings": [{"ticker": "AAPL", "quantity": 2}]}, "u1")
+    assert store.get_portfolio(p["id"], "u1")["holdings"][0]["quantity"] == 2
+    store.update_portfolio(p["id"], {"name": "B", "holdings": []}, "u1")
+    assert [r["name"] for r in store.list_portfolios("u1")] == ["B"]
+    assert store.get_portfolio(p["id"], "u1")["created_at"] == p["created_at"]
+    store.delete_portfolio(p["id"], "u1")
+    assert store.get_portfolio(p["id"], "u1") is None
+
+
+def test_accounts_only_see_their_own_portfolios(store):
+    mine = store.create_portfolio({"name": "Mine", "holdings": []}, "alice")
+    store.create_portfolio({"name": "Theirs", "holdings": []}, "bob")
+    assert [p["name"] for p in store.list_portfolios("alice")] == ["Mine"]
+    assert store.get_portfolio(mine["id"], "bob") is None                       # can't read it
+    store.update_portfolio(mine["id"], {"name": "Hacked", "holdings": []}, "bob")
+    assert store.get_portfolio(mine["id"], "alice")["name"] == "Mine"            # can't change it
+    store.delete_portfolio(mine["id"], "bob")
+    assert store.get_portfolio(mine["id"], "alice") is not None                  # can't delete it
+    with pytest.raises(ValueError):
+        store.list_portfolios(None)                                              # no owner is an error, not "all"
+    assert len(store.list_portfolios(store.ANY)) == 2                            # only local mode sees all
+
+
+def test_first_account_adopts_earlier_portfolios(store):
+    legacy = store.create_portfolio({"name": "Before accounts", "holdings": []}, store.ANY)
+    first = store.create_user("Owner", "hash1")
+    second = store.create_user("someone", "hash2")
+    assert store.get_portfolio(legacy["id"], first["id"])["name"] == "Before accounts"
+    assert store.list_portfolios(second["id"]) == []
+    with pytest.raises(store.UsernameTaken):
+        store.create_user("OWNER", "hash3")                                      # names are case-insensitive
+    assert store.get_user_by_name("owner")["id"] == first["id"]
+
+
+def test_secret_created_once(store):
+    a = store.get_or_create_secret("session", lambda: "first")
+    b = store.get_or_create_secret("session", lambda: "second")
+    assert a == b == "first"
 
 
 def test_prices_replace_and_order(store):
@@ -104,7 +142,7 @@ def test_meta_upsert(store):
 
 
 def test_runs_capped_at_20(store):
-    p = store.save_portfolio({"name": "R", "holdings": []})
+    p = store.create_portfolio({"name": "R", "holdings": []}, "u1")
     for i in range(23):
         store.save_run(p["id"], {"i": i}, {"i": i})
     with store.connect() as c:

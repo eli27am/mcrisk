@@ -37,18 +37,18 @@ Steps:
 3. Open the site: the bottom of the left sidebar should read **Storage: Postgres**. If it reads
    *Storage: temporary — add a database* (in red), the function cannot see `DATABASE_URL`.
 
-4. **Protect the site with a sign-in.** In **Settings → Environment Variables** add `MCRISK_USERNAME` and
-   `MCRISK_PASSWORD` (choose a long password), then **Redeploy**. Every page and API call then needs a signed-in
-   session; signing out is the arrow button at the top right. Until both variables exist, a Vercel deployment is
-   **locked** and the sign-in page says what to set — it is never left open by accident.
+**Accounts.** On Vercel every visitor signs in. Anyone can **create an account** from the sign-in page (username +
+password, nothing to configure in Vercel), and each account sees only its own portfolios and runs. Signing out is the
+arrow button at the top right. Locally, accounts are off unless you export `MCRISK_REQUIRE_SIGNIN=1`.
 
-**How sign-in works.** One owner account, read from those environment variables (never stored in the repository or
-the database). After signing in, the browser holds an HttpOnly, SameSite=Lax cookie signed with HMAC-SHA256 — for 30
-days with *Keep me signed in*, otherwise until the browser closes (and at most 12 hours). Changing the password signs
-every device out; set `MCRISK_SESSION_SECRET` if you want sessions to survive a password change. After 8 wrong
-attempts from one address, sign-in pauses for 15 minutes (counted in the database, so it holds across serverless
-instances). Requests from other websites are refused. Locally, sign-in is off unless you export the two variables
-before `./run.sh`.
+* Passwords are stored only as salted PBKDF2-HMAC-SHA256 hashes (600,000 rounds). There is no password reset.
+* Sessions are HttpOnly, SameSite=Lax cookies signed with HMAC-SHA256; the key is generated once and kept in the
+  database (or set `MCRISK_SESSION_SECRET`). *Keep me signed in* lasts 30 days, otherwise until the browser closes
+  (12 hours at most). Changing an account's password ends its other sessions.
+* Limits per network address: 8 wrong passwords → 15-minute pause; 5 new accounts per hour.
+* Every portfolio request is checked against the signed-in account; another account's portfolio is simply "not found".
+* The **first account created** takes over any portfolios saved before accounts existed.
+* Optional: `MCRISK_ALLOW_SIGNUP=false` closes registration (existing accounts keep working).
 
 **How storage works.** `backend/storage.py` has two backends with identical tables:
 

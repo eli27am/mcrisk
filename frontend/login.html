@@ -13,25 +13,38 @@
 <main class="auth-wrap">
   <div class="auth-card" id="auth-card">
     <div class="auth-brand"><span class="brand"><span class="mark" id="brand-mark"></span><span class="txt"><b>MC Risk</b></span></span></div>
-    <h1>Sign in</h1>
-    <p class="auth-sub">This workspace is private. Sign in to see your portfolios.</p>
+    <div class="seg lg auth-mode" id="auth-mode" data-seg="auth-mode" hidden>
+      <button type="button" data-mode="signin" class="on" aria-pressed="true">Sign in</button>
+      <button type="button" data-mode="register" aria-pressed="false">Create account</button>
+    </div>
+    <h1 id="auth-title">Sign in</h1>
+    <p class="auth-sub" id="auth-sub">Sign in to see your portfolios.</p>
     <div id="auth-msg" role="alert" aria-live="assertive"></div>
     <form id="auth-form" method="post" action="/login" novalidate>
       <label class="f" for="u">Username
-        <input id="u" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+        <input id="u" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required autofocus>
+        <span class="h" id="u-hint" hidden>3–32 characters: letters, numbers, dots, dashes or underscores.</span>
       </label>
       <label class="f" for="p">Password
         <span class="pw-wrap">
-          <input id="p" name="password" type="password" autocomplete="current-password" required>
-          <button class="btn sm icon ghost pw-eye" id="pw-eye" type="button" aria-label="Show password" aria-pressed="false" aria-controls="p" title="Show password"></button>
+          <input id="p" name="password" type="password" autocomplete="current-password" maxlength="200" required>
+          <button class="btn sm icon ghost pw-eye" id="pw-eye" type="button" aria-label="Show password" aria-pressed="false" aria-controls="p p2" title="Show password"></button>
         </span>
         <span class="h caps" id="caps" hidden>Caps Lock is on</span>
       </label>
+      <label class="f" for="p2" id="p2-row" hidden>Confirm password
+        <input id="p2" name="password2" type="password" autocomplete="new-password" maxlength="200">
+      </label>
+      <ul class="pw-rules" id="pw-rules" hidden aria-live="polite">
+        <li data-rule="len">At least 8 characters</li>
+        <li data-rule="match">Passwords match</li>
+      </ul>
       <label class="auth-remember" for="remember">
         <input id="remember" type="checkbox" checked>
         <span>Keep me signed in on this device for 30 days</span>
       </label>
       <button class="btn primary lg auth-submit" id="submit" type="submit" disabled><span class="lbl">Sign in</span></button>
+      <p class="auth-note" id="reg-note" hidden>There's no password reset, so keep your password somewhere safe.</p>
     </form>
   </div>
 </main>

@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -65,8 +66,8 @@ _est_cache: Dict[str, Any] = {}
 CTX_TTL = 600
 
 
-def _portfolio(pid: str) -> Dict:
-    pf = storage.get_portfolio(pid)
+def _portfolio(pid: str, request: Request) -> Dict:
+    pf = storage.get_portfolio(pid, _owner(request))
     if not pf:
         raise HTTPException(404, "Portfolio not found")
     return pf
@@ -116,7 +117,7 @@ def _estimates(pf: Dict, ctx: Dict, assumptions: Dict) -> Dict:
     return est
 
 
-def _persist_settings(pf: Dict, section: str, values: Dict) -> Dict:
+def _persist_settings(pf: Dict, section: str, values: Dict, owner) -> Dict:
     # validate before anything is stored, so an invalid request never corrupts saved settings
     (EstimationSettings if section == "assumptions" else SimulationConfig).from_dict(values)
     settings = dict(pf.get("settings") or {})
@@ -125,7 +126,7 @@ def _persist_settings(pf: Dict, section: str, values: Dict) -> Dict:
     settings[section] = values
     body = dict(pf)
     body["settings"] = settings
-    return storage.save_portfolio(body, pf["id"])
+    return storage.update_portfolio(pf["id"], body, owner)
 
 
 @app.exception_handler(pfm.PortfolioError)
@@ -149,7 +150,7 @@ def _startup():
 
 
 # ------------------------------------------------------------------ sign-in
-_PUBLIC = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status"}
+_PUBLIC = {"/login", "/api/auth/login", "/api/auth/register", "/api/auth/logout", "/api/auth/status"}
 
 
 def _safe_next(target: Optional[str]) -> str:
@@ -166,74 +167,119 @@ def _same_origin(request: Request) -> bool:
     return urlparse(origin).netloc == request.headers.get("host", "")
 
 
+async def _current_user(request: Request) -> Optional[Dict]:
+    tok = request.cookies.get(auth.COOKIE)
+    return await run_in_threadpool(auth.verify_token, tok) if tok else None
+
+
 @app.middleware("http")
 async def _require_sign_in(request: Request, call_next):
+    """Every request outside the sign-in page needs a signed-in account; it is scoped to that account."""
     path = request.url.path
-    m = auth.mode()
-    if m == "off" or path in _PUBLIC or path.startswith(("/static/", "/vendor/")):
+    if auth.mode() == "off":
+        request.state.owner, request.state.user = storage.ANY, None
         return await call_next(request)
-    if m == "on" and auth.verify_token(request.cookies.get(auth.COOKIE)):
+    if path in _PUBLIC or path.startswith(("/static/", "/vendor/")):
+        return await call_next(request)
+    user = await _current_user(request)
+    if user:
         if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
             return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        request.state.owner, request.state.user = user["id"], user
         return await call_next(request)
     wants_page = request.method == "GET" and (not path.startswith("/api/") or "text/html" in request.headers.get("accept", ""))
     if wants_page:
         nxt = path + (f"?{request.url.query}" if request.url.query else "")
         return RedirectResponse("/login" + ("" if nxt == "/" else f"?next={quote(nxt, safe='')}"), status_code=303)
-    return JSONResponse({"detail": "Sign in to continue", "auth": m}, status_code=401)
+    return JSONResponse({"detail": "Sign in to continue"}, status_code=401)
+
+
+def _owner(request: Request):
+    owner = getattr(request.state, "owner", None)
+    if owner is None:                               # defensive: never serve data without a scope
+        raise HTTPException(401, "Sign in to continue")
+    return owner
 
 
 def _is_https(request: Request) -> bool:
     return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https")
 
 
+def _signed_in(request: Request, user: Dict, remember: bool, status: int = 200) -> JSONResponse:
+    resp = JSONResponse({"ok": True, "user": user["username"]}, status_code=status)
+    resp.set_cookie(auth.COOKIE, auth.make_token(user, remember), httponly=True, samesite="lax",
+                    secure=_is_https(request), path="/", max_age=auth.REMEMBER_SECONDS if remember else None)
+    return resp
+
+
+def _too_many(minutes: int, what: str) -> JSONResponse:
+    return JSONResponse({"detail": f"Too many {what}. Try again in {minutes} minutes."}, status_code=429,
+                        headers={"Retry-After": str(minutes * 60)})
+
+
 @app.get("/login")
-def login_page(request: Request, next: Optional[str] = None):
-    m = auth.mode()
-    if m == "off" or (m == "on" and auth.verify_token(request.cookies.get(auth.COOKIE))):
+async def login_page(request: Request, next: Optional[str] = None):
+    if auth.mode() == "off" or await _current_user(request):
         return RedirectResponse(_safe_next(next), status_code=303)
     return FileResponse(FRONTEND_DIR / "login.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/auth/status")
-def auth_status(request: Request):
-    return {"mode": auth.mode(), "user": auth.verify_token(request.cookies.get(auth.COOKIE))}
+async def auth_status(request: Request):
+    user = await _current_user(request) if auth.mode() == "on" else None
+    return {"mode": auth.mode(), "user": user["username"] if user else None, "signup": auth.signup_open()}
+
+
+def _credentials(body: Dict):
+    return str(body.get("username") or "").strip(), str(body.get("password") or ""), bool(body.get("remember"))
 
 
 @app.post("/api/auth/login")
-async def auth_login(request: Request, body: Dict = Body(default={})):
-    m = auth.mode()
-    if m == "off":
+def auth_login(request: Request, body: Dict = Body(default={})):
+    if auth.mode() == "off":
         return {"ok": True, "user": None}
-    if m == "locked":
-        return JSONResponse({"detail": "Sign-in isn't set up on this site yet: add MCRISK_USERNAME and MCRISK_PASSWORD "
-                                       "in Vercel → Settings → Environment Variables, then redeploy."}, status_code=503)
     if not _same_origin(request):
         return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
     client = auth.client_address(request)
-    if auth.failures(client) >= auth.MAX_FAILURES:
-        return JSONResponse({"detail": f"Too many attempts. Try again in {auth.FAILURE_WINDOW_MIN} minutes."},
-                            status_code=429, headers={"Retry-After": str(auth.FAILURE_WINDOW_MIN * 60)})
-    username = str(body.get("username") or "").strip()
-    password = str(body.get("password") or "")
-    remember = bool(body.get("remember"))
+    if auth.recent(client, "login") >= auth.LOGIN_MAX:
+        return _too_many(auth.LOGIN_WINDOW_MIN, "sign-in attempts")
+    username, password, remember = _credentials(body)
     if not username or not password:
         return JSONResponse({"detail": "Enter your username and password."}, status_code=422)
-    if not auth.check_credentials(username, password):
-        n = auth.record_failure(client)
-        await asyncio.sleep(0.6)                     # slow down guessing a little more
-        left = auth.MAX_FAILURES - n
+    user = auth.authenticate(username, password)
+    if not user:
+        left = auth.LOGIN_MAX - auth.record(client, "login")
+        if left <= 0:
+            return _too_many(auth.LOGIN_WINDOW_MIN, "sign-in attempts")
         msg = "Incorrect username or password."
-        if 0 < left <= 3:
-            msg += f" {left} attempt{'s' if left != 1 else ''} left before a {auth.FAILURE_WINDOW_MIN}-minute pause."
-        elif left <= 0:
-            msg = f"Too many attempts. Try again in {auth.FAILURE_WINDOW_MIN} minutes."
-        return JSONResponse({"detail": msg}, status_code=401 if left > 0 else 429)
-    auth.clear_failures(client)
-    resp = JSONResponse({"ok": True, "user": username})
-    resp.set_cookie(auth.COOKIE, auth.make_token(username, remember), httponly=True, samesite="lax",
-                    secure=_is_https(request), path="/", max_age=auth.REMEMBER_SECONDS if remember else None)
-    return resp
+        if left <= 3:
+            msg += f" {left} attempt{'s' if left != 1 else ''} left before a {auth.LOGIN_WINDOW_MIN}-minute pause."
+        return JSONResponse({"detail": msg}, status_code=401)
+    auth.clear(client, "login")
+    return _signed_in(request, user, remember)
+
+
+@app.post("/api/auth/register")
+def auth_register(request: Request, body: Dict = Body(default={})):
+    if auth.mode() == "off":
+        return JSONResponse({"detail": "Accounts are only used on the hosted site."}, status_code=400)
+    if not auth.signup_open():
+        return JSONResponse({"detail": "New accounts are closed on this site."}, status_code=403)
+    if not _same_origin(request):
+        return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+    client = auth.client_address(request)
+    if auth.recent(client, "signup") >= auth.SIGNUP_MAX:
+        return _too_many(auth.SIGNUP_WINDOW_MIN, "new accounts from this network")
+    username, password, remember = _credentials(body)
+    problem = auth.validate_new_account(username, password)
+    if problem:
+        return JSONResponse({"detail": problem}, status_code=422)
+    try:
+        user = auth.register(username, password)
+    except storage.UsernameTaken:
+        return JSONResponse({"detail": "That username is taken. Pick another one."}, status_code=409)
+    auth.record(client, "signup")
+    return _signed_in(request, storage.get_user(user["id"]), remember, status=201)
 
 
 @app.post("/api/auth/logout")
@@ -243,14 +289,13 @@ def auth_logout(request: Request):
     return resp
 
 
-# --------------------------------------------------------------------- meta
 @app.get("/api/health")
 def health(request: Request):
     return {"ok": True, "data_source": DATA_SOURCE_NAME, "benchmark": BENCHMARK_LABEL,
             "allowed_simulations": ALLOWED_SIMULATIONS, "allowed_horizons": ALLOWED_HORIZONS,
             "defaults": {"assumptions": DEFAULT_ASSUMPTIONS, "simulation": DEFAULT_SIMULATION},
             # SQLite on a serverless host lives in /tmp and is lost when the instance is recycled
-            "auth": {"mode": auth.mode(), "user": auth.verify_token(request.cookies.get(auth.COOKIE))},
+            "auth": {"mode": auth.mode(), "user": (getattr(request.state, "user", None) or {}).get("username")},
             "storage": {"backend": storage.BACKEND,
                         "persistent": storage.BACKEND == "postgres" or not ON_VERCEL}}
 
@@ -278,59 +323,59 @@ def risk_free():
 
 # --------------------------------------------------------------- portfolios
 @app.get("/api/portfolios")
-def portfolios():
-    return storage.list_portfolios()
+def portfolios(request: Request):
+    return storage.list_portfolios(_owner(request))
 
 
 @app.post("/api/portfolios")
-def create_portfolio(body: Dict = Body(...)):
-    return storage.save_portfolio(pfm.validate_portfolio_body(body))
+def create_portfolio(request: Request, body: Dict = Body(...)):
+    return storage.create_portfolio(pfm.validate_portfolio_body(body), _owner(request))
 
 
 @app.get("/api/portfolios/{pid}")
-def get_portfolio(pid: str):
-    pf = _portfolio(pid)
+def get_portfolio(request: Request, pid: str):
+    pf = _portfolio(pid, request)
     pf["settings"] = {"assumptions": _assumptions(pf), "simulation": _sim_settings(pf)}
     return pf
 
 
 @app.put("/api/portfolios/{pid}")
-def update_portfolio(pid: str, body: Dict = Body(...)):
-    pf = _portfolio(pid)
+def update_portfolio(request: Request, pid: str, body: Dict = Body(...)):
+    pf = _portfolio(pid, request)
     merged = {**pf, **body}
     merged["settings"] = body.get("settings") or pf.get("settings") or {}
-    return storage.save_portfolio(pfm.validate_portfolio_body(merged), pid)
+    return storage.update_portfolio(pid, pfm.validate_portfolio_body(merged), _owner(request))
 
 
 @app.delete("/api/portfolios/{pid}")
-def delete_portfolio(pid: str):
-    _portfolio(pid)
-    storage.delete_portfolio(pid)
+def delete_portfolio(request: Request, pid: str):
+    _portfolio(pid, request)
+    storage.delete_portfolio(pid, _owner(request))
     return {"deleted": pid}
 
 
 @app.get("/api/portfolios/{pid}/valuation")
-def valuation(pid: str, refresh: bool = False):
-    pf = _portfolio(pid)
+def valuation(request: Request, pid: str, refresh: bool = False):
+    pf = _portfolio(pid, request)
     return pfm.valuation_payload(_context(pf, force=refresh))
 
 
 @app.post("/api/portfolios/{pid}/estimates")
-def estimates(pid: str, body: Dict = Body(default={})):
-    pf = _portfolio(pid)
+def estimates(request: Request, pid: str, body: Dict = Body(default={})):
+    pf = _portfolio(pid, request)
     a = _assumptions(pf, body)
-    pf = _persist_settings(pf, "assumptions", a)
+    pf = _persist_settings(pf, "assumptions", a, _owner(request))
     ctx = _context(pf)
     return _estimates(pf, ctx, a)
 
 
 @app.post("/api/portfolios/{pid}/simulate")
-def simulate(pid: str, body: Dict = Body(default={})):
-    pf = _portfolio(pid)
+def simulate(request: Request, pid: str, body: Dict = Body(default={})):
+    pf = _portfolio(pid, request)
     a = _assumptions(pf, body.get("assumptions"))
     s = _sim_settings(pf, body.get("simulation"))
-    pf = _persist_settings(pf, "assumptions", a)
-    pf = _persist_settings(pf, "simulation", s)
+    pf = _persist_settings(pf, "assumptions", a, _owner(request))
+    pf = _persist_settings(pf, "simulation", s, _owner(request))
     ctx = _context(pf)
     est = _estimates(pf, ctx, a)
     t0 = time.time()
@@ -352,7 +397,8 @@ def simulate(pid: str, body: Dict = Body(default={})):
 
 
 @app.get("/api/portfolios/{pid}/runs/latest")
-def latest(pid: str):
+def latest(request: Request, pid: str):
+    _portfolio(pid, request)                 # the run must belong to one of this account's portfolios
     r = storage.latest_run(pid)
     if not r:
         raise HTTPException(404, "No simulation has been run for this portfolio yet")
@@ -361,8 +407,8 @@ def latest(pid: str):
 
 
 @app.get("/api/portfolios/{pid}/history")
-def history(pid: str, years: Optional[int] = None):
-    pf = _portfolio(pid)
+def history(request: Request, pid: str, years: Optional[int] = None):
+    pf = _portfolio(pid, request)
     return pfm.performance_history(_context(pf), years)
 
 
@@ -373,38 +419,38 @@ def scenarios():
 
 
 @app.post("/api/portfolios/{pid}/stress")
-def run_stress(pid: str, body: Dict = Body(...)):
-    pf = _portfolio(pid)
+def run_stress(request: Request, pid: str, body: Dict = Body(...)):
+    pf = _portfolio(pid, request)
     ctx = _context(pf)
     est = _estimates(pf, ctx, _assumptions(pf))
     return pfm.run_stress(ctx, est, body)
 
 
 @app.post("/api/portfolios/{pid}/stress/all")
-def run_stress_all(pid: str):
-    pf = _portfolio(pid)
+def run_stress_all(request: Request, pid: str):
+    pf = _portfolio(pid, request)
     ctx = _context(pf)
     est = _estimates(pf, ctx, _assumptions(pf))
     return pfm.run_all_stress(ctx, est)
 
 
 @app.post("/api/portfolios/{pid}/sensitivity")
-def run_sensitivity(pid: str, body: Dict = Body(default={})):
-    pf = _portfolio(pid)
+def run_sensitivity(request: Request, pid: str, body: Dict = Body(default={})):
+    pf = _portfolio(pid, request)
     ctx = _context(pf)
     est = _estimates(pf, ctx, _assumptions(pf))
     return pfm.run_sensitivity(ctx, est, body.get("weights"))
 
 
 @app.post("/api/portfolios/{pid}/rebalance")
-def rebalance(pid: str, body: Dict = Body(...)):
-    pf = _portfolio(pid)
+def rebalance(request: Request, pid: str, body: Dict = Body(...)):
+    pf = _portfolio(pid, request)
     return pfm.rebalance_plan(_context(pf), body.get("targets") or {})
 
 
 @app.get("/api/portfolios/{pid}/report", response_class=HTMLResponse)
-def get_report(pid: str, run_id: Optional[str] = None):
-    pf = _portfolio(pid)
+def get_report(request: Request, pid: str, run_id: Optional[str] = None):
+    pf = _portfolio(pid, request)
     run = storage.get_run(run_id) if run_id else storage.latest_run(pid)
     if not run or run["portfolio_id"] != pid:
         raise HTTPException(404, "Run a simulation before exporting a report")

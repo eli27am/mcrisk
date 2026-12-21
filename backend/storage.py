@@ -69,11 +69,23 @@ CREATE TABLE IF NOT EXISTS meta (
     body TEXT NOT NULL,
     fetched_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS login_failures (
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    username_lc TEXT NOT NULL UNIQUE,
+    pw_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_secrets (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_events (
     client TEXT NOT NULL,
+    kind TEXT NOT NULL,
     at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS login_failures_client ON login_failures(client, at);
+CREATE INDEX IF NOT EXISTS auth_events_client ON auth_events(client, kind, at);
 """
 
 # Kept for anything that imported the old constant.
@@ -213,6 +225,12 @@ def init_db() -> None:
     try:
         with connect() as c:
             c.script(_TABLES.format(real="DOUBLE PRECISION" if BACKEND == "postgres" else "REAL"))
+            # portfolios.owner: the account a portfolio belongs to (NULL = created before accounts existed)
+            if BACKEND == "postgres":
+                c.run("ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS owner TEXT")
+            elif not any(r["name"] == "owner" for r in c.all("PRAGMA table_info(portfolios)")):
+                c.run("ALTER TABLE portfolios ADD COLUMN owner TEXT")
+            c.run("CREATE INDEX IF NOT EXISTS portfolios_owner ON portfolios(owner)")
     except Exception:
         _ready = False
         raise
@@ -236,15 +254,35 @@ def _upsert(c, table: str, cols: tuple, key: tuple, rows: List[tuple]) -> None:
 
 
 # ---------------------------------------------------------------- portfolios
-def list_portfolios() -> List[Dict[str, Any]]:
+class _Any:
+    """Owner placeholder meaning "every portfolio": only used when sign-in is off (local use)."""
+
+    def __repr__(self) -> str:
+        return "ANY"
+
+
+ANY = _Any()
+
+
+def _owner_clause(owner) -> tuple:
+    if owner is ANY:
+        return "", ()
+    if not owner:
+        raise ValueError("owner is required")      # never fall back to "all portfolios" by accident
+    return " AND owner=?", (owner,)
+
+
+def list_portfolios(owner) -> List[Dict[str, Any]]:
+    clause, params = _owner_clause(owner)
     with connect() as c:
-        rows = c.all("SELECT id, name, updated_at FROM portfolios ORDER BY updated_at DESC")
+        rows = c.all("SELECT id, name, updated_at FROM portfolios WHERE 1=1" + clause + " ORDER BY updated_at DESC", params)
     return [dict(r) for r in rows]
 
 
-def get_portfolio(pid: str) -> Optional[Dict[str, Any]]:
+def get_portfolio(pid: str, owner) -> Optional[Dict[str, Any]]:
+    clause, params = _owner_clause(owner)
     with connect() as c:
-        row = c.one("SELECT id, name, body, created_at, updated_at FROM portfolios WHERE id=?", (pid,))
+        row = c.one("SELECT id, name, body, created_at, updated_at FROM portfolios WHERE id=?" + clause, (pid,) + params)
     if not row:
         return None
     body = json.loads(row["body"])
@@ -252,24 +290,40 @@ def get_portfolio(pid: str) -> Optional[Dict[str, Any]]:
     return body
 
 
-def save_portfolio(body: Dict[str, Any], pid: Optional[str] = None) -> Dict[str, Any]:
-    pid = pid or body.get("id") or uuid.uuid4().hex[:12]
+def create_portfolio(body: Dict[str, Any], owner) -> Dict[str, Any]:
+    """Always a new id: a client-supplied id can never overwrite someone else's portfolio."""
+    pid = uuid.uuid4().hex[:12]
     ts = now_iso()
     clean = {k: v for k, v in body.items() if k not in ("id", "created_at", "updated_at")}
     name = clean.get("name") or "Untitled portfolio"
     with connect() as c:
-        existing = c.one("SELECT created_at FROM portfolios WHERE id=?", (pid,))
-        if existing:
-            c.run("UPDATE portfolios SET name=?, body=?, updated_at=? WHERE id=?",
-                  (name, json.dumps(clean), ts, pid))
-        else:
-            c.run("INSERT INTO portfolios (id, name, body, created_at, updated_at) VALUES (?,?,?,?,?)",
-                  (pid, name, json.dumps(clean), ts, ts))
-    return get_portfolio(pid)
+        c.run("INSERT INTO portfolios (id, name, body, created_at, updated_at, owner) VALUES (?,?,?,?,?,?)",
+              (pid, name, json.dumps(clean), ts, ts, None if owner is ANY else owner))
+    return get_portfolio(pid, owner)
 
 
-def delete_portfolio(pid: str) -> None:
+def update_portfolio(pid: str, body: Dict[str, Any], owner) -> Optional[Dict[str, Any]]:
+    clause, params = _owner_clause(owner)
+    clean = {k: v for k, v in body.items() if k not in ("id", "created_at", "updated_at")}
+    name = clean.get("name") or "Untitled portfolio"
     with connect() as c:
+        c.run("UPDATE portfolios SET name=?, body=?, updated_at=? WHERE id=?" + clause,
+              (name, json.dumps(clean), now_iso(), pid) + params)
+    return get_portfolio(pid, owner)
+
+
+def save_portfolio(body: Dict[str, Any], pid: Optional[str] = None, owner=ANY) -> Dict[str, Any]:
+    """Create (no pid) or update. Kept for local scripts and tests; the API uses create/update with an owner."""
+    if pid and get_portfolio(pid, owner):
+        return update_portfolio(pid, body, owner)
+    return create_portfolio(body, owner)
+
+
+def delete_portfolio(pid: str, owner) -> None:
+    clause, params = _owner_clause(owner)
+    with connect() as c:
+        if not c.one("SELECT id FROM portfolios WHERE id=?" + clause, (pid,) + params):
+            return
         c.run("DELETE FROM portfolios WHERE id=?", (pid,))
         c.run("DELETE FROM runs WHERE portfolio_id=?", (pid,))
 
@@ -341,19 +395,73 @@ def store_meta(ticker: str, body: Dict[str, Any]) -> None:
         _upsert(c, "meta", ("ticker", "body", "fetched_at"), ("ticker",), [(ticker, json.dumps(body), now_iso())])
 
 
+# ------------------------------------------------------------------ accounts
+def get_user_by_name(username: str) -> Optional[Dict[str, Any]]:
+    with connect() as c:
+        row = c.one("SELECT id, username, pw_hash, created_at FROM users WHERE username_lc=?", (username.lower(),))
+    return dict(row) if row else None
+
+
+def get_user(uid: str) -> Optional[Dict[str, Any]]:
+    with connect() as c:
+        row = c.one("SELECT id, username, pw_hash, created_at FROM users WHERE id=?", (uid,))
+    return dict(row) if row else None
+
+
+class UsernameTaken(Exception):
+    pass
+
+
+def create_user(username: str, pw_hash: str) -> Dict[str, Any]:
+    """Creates an account. The very first account also takes over portfolios saved before accounts existed."""
+    uid = uuid.uuid4().hex
+    with connect() as c:
+        if c.one("SELECT id FROM users WHERE username_lc=?", (username.lower(),)):
+            raise UsernameTaken(username)
+        first = c.one("SELECT COUNT(*) AS n FROM users")["n"] == 0
+        try:
+            c.run("INSERT INTO users (id, username, username_lc, pw_hash, created_at) VALUES (?,?,?,?,?)",
+                  (uid, username, username.lower(), pw_hash, now_iso()))
+        except Exception as e:                       # unique index: two sign-ups racing for one name
+            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
+                raise UsernameTaken(username)
+            raise
+        if first:
+            c.run("UPDATE portfolios SET owner=? WHERE owner IS NULL", (uid,))
+    return {"id": uid, "username": username}
+
+
+def count_users() -> int:
+    with connect() as c:
+        return int(c.one("SELECT COUNT(*) AS n FROM users")["n"])
+
+
+def get_or_create_secret(name: str, make) -> str:
+    with connect() as c:
+        row = c.one("SELECT value FROM app_secrets WHERE name=?", (name,))
+        if row:
+            return row["value"]
+        value = make()
+        if BACKEND == "postgres":
+            c.run("INSERT INTO app_secrets (name, value) VALUES (?,?) ON CONFLICT (name) DO NOTHING", (name, value))
+        else:
+            c.run("INSERT OR IGNORE INTO app_secrets (name, value) VALUES (?,?)", (name, value))
+        return c.one("SELECT value FROM app_secrets WHERE name=?", (name,))["value"]   # whoever won a race
+
+
 # ------------------------------------------------------------ sign-in throttle
-def record_login_failure(client: str, at: str, prune_before: str) -> None:
+def record_auth_event(client: str, kind: str, at: str, prune_before: str) -> None:
     with connect() as c:
-        c.run("DELETE FROM login_failures WHERE at < ?", (prune_before,))
-        c.run("INSERT INTO login_failures (client, at) VALUES (?,?)", (client, at))
+        c.run("DELETE FROM auth_events WHERE at < ?", (prune_before,))
+        c.run("INSERT INTO auth_events (client, kind, at) VALUES (?,?,?)", (client, kind, at))
 
 
-def count_login_failures(client: str, since: str) -> int:
+def count_auth_events(client: str, kind: str, since: str) -> int:
     with connect() as c:
-        row = c.one("SELECT COUNT(*) AS n FROM login_failures WHERE client=? AND at >= ?", (client, since))
+        row = c.one("SELECT COUNT(*) AS n FROM auth_events WHERE client=? AND kind=? AND at >= ?", (client, kind, since))
     return int(row["n"]) if row else 0
 
 
-def clear_login_failures(client: str) -> None:
+def clear_auth_events(client: str, kind: str) -> None:
     with connect() as c:
-        c.run("DELETE FROM login_failures WHERE client=?", (client,))
+        c.run("DELETE FROM auth_events WHERE client=? AND kind=?", (client, kind))
