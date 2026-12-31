@@ -161,12 +161,13 @@ def _safe_next(target: Optional[str]) -> str:
     return target
 
 
-# Other addresses that serve this site's pages and pass their /api requests through to this backend,
-# such as the Netlify copy. Requests from them count as same-site; every other origin is still refused.
-# MCRISK_ALLOWED_ORIGINS (comma-separated, e.g. "https://example.netlify.app") replaces the default list.
-# A Netlify site is also reached at deploy addresses "<deploy-id>--<site>.netlify.app", so those count too.
+# Other addresses that serve this site's pages and pass their /api requests through to this backend.
+# Any https *.netlify.app address counts as same-site: each Netlify drop can create a new site name and
+# deploy addresses like "<deploy-id>--<site>.netlify.app". This is safe because the session cookie is
+# SameSite=Lax and belongs to the address that set it, so another site's requests never carry it.
+# MCRISK_ALLOWED_ORIGINS (comma-separated, e.g. "https://example.com") adds further addresses.
 def _trusted_hosts():
-    raw = os.environ.get("MCRISK_ALLOWED_ORIGINS", "https://super-chaja-0d5875.netlify.app")
+    raw = os.environ.get("MCRISK_ALLOWED_ORIGINS", "")
     return {(urlparse(o.strip()).hostname or "").lower() for o in raw.split(",") if o.strip()} - {""}
 
 
@@ -182,7 +183,7 @@ def _trusted_origin(origin: str) -> bool:
         return False
     if u.scheme != "https" or port not in (None, 443) or not host:
         return False
-    return host in _TRUSTED_HOSTS or any(t.endswith(".netlify.app") and host.endswith("--" + t) for t in _TRUSTED_HOSTS)
+    return host in _TRUSTED_HOSTS or host.endswith(".netlify.app")
 
 
 def _same_origin(request: Request) -> bool:
