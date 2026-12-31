@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from typing import Any, Dict, Optional
 
@@ -150,7 +151,7 @@ def _startup():
 
 
 # ------------------------------------------------------------------ sign-in
-_PUBLIC = {"/login", "/api/auth/login", "/api/auth/register", "/api/auth/logout", "/api/auth/status"}
+_PUBLIC = {"/login", "/favicon.ico", "/api/auth/login", "/api/auth/register", "/api/auth/logout", "/api/auth/status"}
 
 
 def _safe_next(target: Optional[str]) -> str:
@@ -160,9 +161,19 @@ def _safe_next(target: Optional[str]) -> str:
     return target
 
 
+# Other addresses that serve this site's pages and pass their /api requests through to this backend,
+# such as the Netlify copy. Requests from them count as same-site; every other origin is still refused.
+# MCRISK_ALLOWED_ORIGINS (comma-separated, e.g. "https://example.netlify.app") replaces the default list.
+_TRUSTED_ORIGINS = {o.strip().rstrip("/").lower()
+                    for o in os.environ.get("MCRISK_ALLOWED_ORIGINS", "https://super-chaja-0d5875.netlify.app").split(",")
+                    if o.strip()}
+
+
 def _same_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
     if not origin:
+        return True
+    if origin.rstrip("/").lower() in _TRUSTED_ORIGINS:
         return True
     return urlparse(origin).netloc == request.headers.get("host", "")
 
@@ -473,6 +484,14 @@ async def _revalidate_static(request, call_next):
     if request.url.path.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    if not (FRONTEND_DIR / "icons" / "favicon-32.png").exists():
+        return Response(status_code=404)
+    return FileResponse(FRONTEND_DIR / "icons" / "favicon-32.png", media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/")
