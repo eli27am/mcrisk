@@ -164,18 +164,42 @@ def _safe_next(target: Optional[str]) -> str:
 # Other addresses that serve this site's pages and pass their /api requests through to this backend,
 # such as the Netlify copy. Requests from them count as same-site; every other origin is still refused.
 # MCRISK_ALLOWED_ORIGINS (comma-separated, e.g. "https://example.netlify.app") replaces the default list.
-_TRUSTED_ORIGINS = {o.strip().rstrip("/").lower()
-                    for o in os.environ.get("MCRISK_ALLOWED_ORIGINS", "https://super-chaja-0d5875.netlify.app").split(",")
-                    if o.strip()}
+# A Netlify site is also reached at deploy addresses "<deploy-id>--<site>.netlify.app", so those count too.
+def _trusted_hosts():
+    raw = os.environ.get("MCRISK_ALLOWED_ORIGINS", "https://super-chaja-0d5875.netlify.app")
+    return {(urlparse(o.strip()).hostname or "").lower() for o in raw.split(",") if o.strip()} - {""}
+
+
+_TRUSTED_HOSTS = _trusted_hosts()
+
+
+def _trusted_origin(origin: str) -> bool:
+    u = urlparse(origin.strip())
+    host = (u.hostname or "").lower()
+    try:
+        port = u.port
+    except ValueError:
+        return False
+    if u.scheme != "https" or port not in (None, 443) or not host:
+        return False
+    return host in _TRUSTED_HOSTS or any(t.endswith(".netlify.app") and host.endswith("--" + t) for t in _TRUSTED_HOSTS)
 
 
 def _same_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
     if not origin:
         return True
-    if origin.rstrip("/").lower() in _TRUSTED_ORIGINS:
-        return True
-    return urlparse(origin).netloc == request.headers.get("host", "")
+    host = request.headers.get("host", "")
+    # a proxy may join several values with commas; every one of them must be acceptable
+    parts = [o.strip() for o in origin.split(",") if o.strip()]
+    return bool(parts) and all(urlparse(o).netloc == host or _trusted_origin(o) for o in parts)
+
+
+def _refused(request: Request) -> JSONResponse:
+    """Says which address was refused, so a mismatch between a front end and this backend can be seen."""
+    origin = request.headers.get("origin", "")[:200]
+    return JSONResponse({"detail": f"Cross-site request refused (request from {origin or 'unknown'}, "
+                                   f"this site is {request.headers.get('host', '')[:200]})"}, status_code=403)
 
 
 async def _current_user(request: Request) -> Optional[Dict]:
@@ -195,7 +219,7 @@ async def _require_sign_in(request: Request, call_next):
     user = await _current_user(request)
     if user:
         if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
-            return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+            return _refused(request)
         request.state.owner, request.state.user = user["id"], user
         return await call_next(request)
     wants_page = request.method == "GET" and (not path.startswith("/api/") or "text/html" in request.headers.get("accept", ""))
@@ -250,7 +274,7 @@ def auth_login(request: Request, body: Dict = Body(default={})):
     if auth.mode() == "off":
         return {"ok": True, "user": None}
     if not _same_origin(request):
-        return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        return _refused(request)
     client = auth.client_address(request)
     if auth.recent(client, "login") >= auth.LOGIN_MAX:
         return _too_many(auth.LOGIN_WINDOW_MIN, "sign-in attempts")
@@ -277,7 +301,7 @@ def auth_register(request: Request, body: Dict = Body(default={})):
     if not auth.signup_open():
         return JSONResponse({"detail": "New accounts are closed on this site."}, status_code=403)
     if not _same_origin(request):
-        return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        return _refused(request)
     client = auth.client_address(request)
     if auth.recent(client, "signup") >= auth.SIGNUP_MAX:
         return _too_many(auth.SIGNUP_WINDOW_MIN, "new accounts from this network")
